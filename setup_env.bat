@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 title hust-tools 环境自动配置
 chcp 65001 >nul
 setlocal enabledelayedexpansion
@@ -8,6 +8,7 @@ set "ROOT=%~dp0"
 REM ---- pip 包列表 ----
 set "CORE_PKGS=pillow pydub numpy matplotlib requests"
 set "FFMPEG_PKG=ffmpeg-python"
+set "MEDIA_PKGS=PyQt6 yt-dlp"
 set "PDF_PKGS=pypdf"
 set "FILE2MD_CORE=python-docx python-pptx openpyxl pdfplumber html2text beautifulsoup4 chardet"
 
@@ -167,8 +168,8 @@ if errorlevel 1 (
 )
 
 REM ---- [1/4] 核心公共依赖 ----
-call :phase "阶段 1/4 - 核心公共依赖" "涉及: File_converter, Pdf_Tool, Png_2_Gif, Eye_map, Location"
-for %%p in (%CORE_PKGS%) do (
+call :phase "阶段 1/4 - 核心公共依赖" "涉及: MediaDesk, File_converter, Pdf_Tool, Png_2_Gif, Eye_map, Location"
+for %%p in (%CORE_PKGS% %MEDIA_PKGS%) do (
     call :pip_ensure "%%p"
     if errorlevel 2 (set /a P_FAIL+=1) else (set /a P_OK+=1)
 )
