@@ -18,6 +18,7 @@ POINTER = Qt.CursorShape.PointingHandCursor
 CENTER = Qt.AlignmentFlag.AlignCenter
 LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 ICONS = {
+    "account": "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM15 9a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM6 18q1.6-4 6-4t6 4",
     "download": "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
     "wave": "M3 10v4m4.5-9v14M12 2v20M16.5 7v10M21 9v6",
     "history": "M3 5v5h5M3.3 10a9 9 0 1 1 2 8M12 7v5l3 2",
@@ -40,12 +41,6 @@ ICONS = {
     "cancel": "M7 6h10q1 0 1 1v10q0 1-1 1H7q-1 0-1-1V7q0-1 1-1Z",
     "arrow": "M5 12h14m-6-6 6 6-6 6",
 }
-LOGO = """<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40">
-<defs><linearGradient id="l" x1="0" y1="0" x2="1" y2="1">
-<stop stop-color="#708dff"/><stop offset=".55" stop-color="#405fff"/><stop offset="1" stop-color="#5633dd"/></linearGradient></defs>
-<rect width="40" height="40" rx="12" fill="url(#l)"/>
-<path d="M9 17v6m5.5-11v16M20 8v24m5.5-19v14M31 17v6" fill="none" stroke="white" stroke-width="3.4" stroke-linecap="round"/>
-</svg>"""
 
 
 def face(size, bold=False, latin=False):
@@ -146,6 +141,7 @@ class Tile(QAbstractButton):
         self.tick = glyph("check", "white", 16, 3)
         self.arrow = glyph("down", MUTED, 18, 2.1)
         self.items = items
+        self.unavailable = ()
         self.value = items[0][1]
         self.locked = ""
         self.original = ""
@@ -166,19 +162,28 @@ class Tile(QAbstractButton):
         self.sync_name()
         self.changed.emit()
 
+    def has_choices(self):
+        return not self.locked and (len(self.items) > 1 or bool(self.unavailable))
+
     def choose(self):
-        if self.locked or len(self.items) < 2:
+        if not self.has_choices():
             return
         menu = QMenu(self)
         menu.setMinimumWidth(self.width())
         menu.setFont(face(14))
         for title, value in self.items:
             action = menu.addAction(title)
-            if value == self.value:
+            if not value and self.unavailable:
+                action.setEnabled(False)
+            elif value == self.value:
                 action.setIcon(icon("check", BLUE, 16))
             action.setData(value)
+        if self.unavailable:
+            menu.addSeparator()
+            for title in self.unavailable:
+                menu.addAction(title.replace("&", "&&")).setEnabled(False)
         chosen = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
-        if chosen:
+        if chosen and any(v == chosen.data() for _, v in self.items):
             if self.isCheckable():
                 self.setChecked(True)
             self.set_value(chosen.data())
@@ -186,7 +191,7 @@ class Tile(QAbstractButton):
 
     def mouseReleaseEvent(self, event):
         if (self.isCheckable() and event.button() == Qt.MouseButton.LeftButton and
-                self.rect().contains(event.pos()) and event.pos().y() >= 70 and len(self.items) > 1):
+                self.rect().contains(event.pos()) and event.pos().y() >= 70 and self.has_choices()):
             self.setDown(False)
             self.choose()
         else:
@@ -194,7 +199,7 @@ class Tile(QAbstractButton):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Down):
-            if len(self.items) > 1:
+            if self.has_choices():
                 self.choose()
             elif self.isCheckable():
                 self.click()
@@ -239,5 +244,5 @@ class Tile(QAbstractButton):
         p.setFont(face(14))
         text = p.fontMetrics().elidedText(self.detail, Qt.TextElideMode.ElideRight, w-61)
         p.drawText(20, 71, w-60, 49, LEFT, text)
-        if len(self.items) > 1 and not self.locked:
+        if self.has_choices():
             p.drawPixmap(w-37, 87, self.arrow)

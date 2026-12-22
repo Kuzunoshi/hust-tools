@@ -8,7 +8,7 @@ set "ROOT=%~dp0"
 REM ---- pip 包列表 ----
 set "CORE_PKGS=pillow pydub numpy matplotlib requests"
 set "FFMPEG_PKG=ffmpeg-python"
-set "MEDIA_PKGS=PyQt6 yt-dlp"
+set "MEDIA_PKGS=PyQt6 yt-dlp qrcode imageio-ffmpeg"
 set "PDF_PKGS=pypdf"
 set "FILE2MD_CORE=python-docx python-pptx openpyxl pdfplumber html2text beautifulsoup4 chardet"
 
@@ -194,7 +194,7 @@ for %%p in (%FILE2MD_CORE%) do (
 call :phase_result
 
 REM ---- [4/4] ffmpeg (系统级) ----
-call :phase "阶段 4/4 - ffmpeg" "涉及: File_converter (视频/音频转换所需)"
+call :phase "阶段 4/4 - ffmpeg" "涉及: MediaDesk, File_converter (视频/音频转换所需)"
 call :check_ffmpeg
 if errorlevel 2 (
     call :warn "ffmpeg 未安装，开始自动安装..."

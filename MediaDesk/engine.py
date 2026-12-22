@@ -5,8 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
-from io import StringIO
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -15,13 +14,12 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 
+from bili_account import Account, HEADERS, validate
+from bili_video import Quality, QualityChanged, check_episode, client, exact_selector, metadata
+
 CODECS = {"mp3": "libmp3lame", "m4a": "aac", "ogg": "libvorbis",
           "flac": "flac", "wav": "pcm_s16le", "wma": "wmav2"}
 LOSSLESS = {"flac", "wav"}
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-           "Referer": "https://www.bilibili.com/"}
-VIEW = "https://api.bilibili.com/x/web-interface/view"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 IDENTIFIER = r"(?:BV[0-9a-zA-Z]{10}|av[0-9]{1,16})"
 
@@ -40,7 +38,8 @@ class DownloadOptions:
     cover: bool = False
     audio: str = ""
     video: bool = True
-    quality: str = "1080"
+    quality: Quality | None = None
+    account: Account = Account()
 
 
 class Cancelled(Exception):
@@ -86,8 +85,10 @@ def parse_link(text: str) -> str:
         if url.hostname == "b23.tv":
             return "https://b23.tv" + url.path.rstrip("/")
         key = url.path.rstrip("/").split("/")[-1]
-        page = parse_qs(url.query).get("p", [""])[0]
-        if page.isdecimal() and 0 < int(page) < 100000:
+        page = parse_qs(url.query, keep_blank_values=True).get("p", [None])[0]
+        if page is not None:
+            if not page.isdecimal() or len(page) > 5 or int(page) <= 0:
+                raise ValueError("分 P 编号无效，请检查链接中的 p 参数。")
             part = f"?p={int(page)}"
     else:
         key = text
@@ -182,6 +183,7 @@ class Job:
         self.progress = progress
         self.outputs: list[Path] = []
         self.errors: list[str] = []
+        self.actual_video = ""
 
     def check(self):
         if self.stop.is_set():
@@ -239,15 +241,12 @@ class Job:
             except Exception as exc:
                 self.errors.append(f"{src.name}  ·  {description(exc)}")
 
-    def cover(self, link: str, tmp: Path):
+    def cover(self, link: str, tmp: Path, account: Account):
         """独立获取投稿封面，不调用任何音视频下载器或 FFmpeg。"""
         from PyQt6.QtGui import QImage
         self.progress("正在获取封面", -1)
         key = urlsplit(link).path.split("/")[-1]
-        params = {"bvid": key} if key.startswith("BV") else {"aid": key[2:]}
-        meta = requests.get(VIEW, params=params, headers=HEADERS, timeout=15)
-        meta.raise_for_status()
-        data = meta.json().get("data") or {}
+        data = metadata(link, account)
         picture = data.get("pic", "")
         if picture.startswith("//"):
             picture = "https:" + picture
@@ -268,37 +267,41 @@ class Job:
         self.save(path, title_for(data.get("title"), data.get("bvid") or key) + ".cover.jpg")
 
     def media(self, link: str, tmp: Path, options: DownloadOptions):
-        from yt_dlp import YoutubeDL
         from yt_dlp.utils import DownloadError
         self.check()
-        self.progress("正在解析视频", -1)
+        self.progress("正在核对所选画质" if options.video else "正在读取音轨", -1)
+        if options.video and not options.quality:
+            raise QualityChanged("请先解析视频并选择可下载的画质。")
+
+        def match(info, *, incomplete=False):
+            if not incomplete:
+                check_episode(link, info)
+
         settings = {
-            "noplaylist": True, "quiet": True, "noprogress": True, "no_warnings": True,
-            "logger": QuietLogger(), "cachedir": False, "socket_timeout": 15, "retries": 2,
-            "fragment_retries": 2, "progress_hooks": [self.hook], "windowsfilenames": True,
+            "match_filter": match,
+            "progress_hooks": [self.hook], "windowsfilenames": True,
             "outtmpl": str(tmp).replace("%", "%%") + "/source.%(ext)s",
-            "format": stream_format(options), "merge_output_format": "mp4",
+            "format": exact_selector(options.quality) if options.video else "bestaudio[ext=m4a]",
+            "merge_output_format": "mp4",
         }
-        # 与原 bilidown 使用同一登录文件，只给下载器一份内存副本。
-        cookies = Path.home() / ".bilidown" / "cookies.txt"
-        if cookies.is_file():
-            settings["cookiefile"] = StringIO(cookies.read_text(encoding="utf-8"))
         if options.video:
             settings["ffmpeg_location"] = ffmpeg_path()
         try:
-            with YoutubeDL(settings) as ydl:
+            with client(options.account, **settings) as ydl:
                 info = ydl.extract_info(link, download=True)
         except DownloadError as exc:
             self.check()
             if "requested format" in str(exc).lower():
-                raise RuntimeError("没有可用的对应清晰度或独立音轨，请更改下载选项。") from exc
-            raise RuntimeError("视频解析或下载失败，请检查链接、网络及观看权限。\n"
-                               + description(exc)) from exc
+                raise QualityChanged("所选画质或音轨已不可用，请重新解析。") from exc
+            raise RuntimeError("下载失败，请检查网络及观看权限，再重新解析。") from exc
         self.check()
         stem = title_for(info.get("title"), info.get("id") or "Bilibili")
         media = tmp / ("source.mp4" if options.video else "source.m4a")
         if not media.is_file():
             raise RuntimeError("未获取到预期格式的媒体文件。")
+        if options.video:
+            self.progress("正在验证视频尺寸", -1)
+            self.actual_video = verify_video(media, options.quality, settings["ffmpeg_location"])
         if options.audio:
             # 同时选视频和音频时复用已下载的音轨，无需再次联网。
             if options.video or options.audio == "mp3":
@@ -337,12 +340,18 @@ class Job:
         self.check()
         self.progress("正在检查链接", -1)
         link = resolve_link(options.link)
+        if options.account.signed_in and (options.audio or options.video):
+            self.progress("正在验证登录状态", -1)
+            current = validate(options.account)
+            if current.vip != options.account.vip:
+                raise QualityChanged("会员状态已经变化，请刷新登录状态后重新解析。")
+            options = replace(options, account=current)
         self.folder.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=self.folder, prefix=".media-") as directory:
             tmp = Path(directory)
             if options.cover:
                 try:
-                    self.cover(link, tmp)
+                    self.cover(link, tmp, options.account)
                 except Cancelled:
                     raise
                 except Exception as exc:
@@ -357,20 +366,23 @@ def title_for(title: str | None, identifier: str) -> str:
     return f"{clean} [{code}]"
 
 
-def stream_format(options: DownloadOptions) -> str:
-    if not options.video:
-        return "bestaudio[ext=m4a]"
-    height = int(options.quality.removesuffix("p60"))
-    filt = f"[ext=mp4][height<={height}]"
-    both = f"bestvideo{filt}+bestaudio[ext=m4a]/best{filt}"
-    if options.quality.endswith("p60"):
-        return f"bestvideo{filt}[fps>=59]+bestaudio[ext=m4a]/" + both
-    return both
-
-
-class QuietLogger:
-    """下载中只向界面发送可读状态，避免将媒体链接写入控制台。"""
-    def debug(self, msg):
-        pass
-
-    warning = error = debug
+def verify_video(path: Path, wanted: Quality, binary: str) -> str:
+    """检查实际成品，对分辨率、音轨或高帧率不符的文件停止发布。"""
+    result = subprocess.run([binary, "-nostdin", "-hide_banner", "-i", str(path)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            timeout=20, creationflags=NO_WINDOW)
+    report = result.stderr.decode("utf-8", "replace")
+    line = next((v for v in report.splitlines() if "Stream #" in v and "Video:" in v
+                 and "attached pic" not in v), "")
+    dims = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+    if not dims or not re.search(r"Stream #.*Audio:", report):
+        raise QualityChanged("视频或音轨不完整，已停止保存。请重新解析。")
+    width, height = map(int, dims.groups())
+    if (wanted.width and wanted.width != width) or (wanted.height and wanted.height != height):
+        raise QualityChanged(f"实际视频为 {width} × {height}，与所选画质不符，未保存。")
+    rate = re.search(r"([\d.]+) fps", line)
+    expected = wanted.fps or (60 if wanted.qn in (116, 74) else 0)
+    if expected >= 48 and (not rate or float(rate[1]) + 1 < expected):
+        raise QualityChanged("无法确认成品达到所选帧率，未保存。请重新解析。")
+    suffix = f" · {rate[1]} fps" if rate else ""
+    return f"{width} × {height}" + suffix

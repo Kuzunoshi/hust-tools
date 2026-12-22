@@ -2,10 +2,11 @@
 from pathlib import Path
 
 from PyQt6.QtCore import QEvent, QProcess, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPalette
-from PyQt6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QLineEdit,
-                             QListWidget, QSizePolicy, QWidget)
+from PyQt6.QtGui import QColor, QPainter, QPalette
+from PyQt6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFrame, QLineEdit,
+                             QListWidget, QSizePolicy, QStyledItemDelegate, QWidget)
 
+from bili_account import Account
 from engine import (AudioOptions, CODECS, DownloadOptions, LOSSLESS, auto_rate,
                     ffmpeg_path, parse_link, source_info)
 from widgets import BLUE, INK, MUTED, SOFT, Banner, Tile, button, face, glyph, label, row
@@ -95,26 +96,124 @@ class Page(QWidget):
         self.refresh()
 
 
+class PartPicker(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.arrow = glyph("down", MUTED, 18, 2.1)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.count() > 1:
+            painter = QPainter(self)
+            painter.drawPixmap(self.width() - 27, (self.height() - 18) // 2, self.arrow)
+
+
 class DownloadPage(Page):
     def __init__(self):
         super().__init__(False)
+        self.catalog = None
+        self.tiers = ()
+        self.has_audio = False
+        self.inspected = False
         self.link = Field()
-        self.banner.content.addWidget(self.link)
+        inputs = row(gap=10)
+        inputs.addWidget(self.link, 1)
+        self.parse = button("解析", kind="analyze", bold=True)
+        self.parse.setToolTip("读取分集和当前账号可用的画质")
+        self.parse.setFixedSize(86, 52)
+        inputs.addWidget(self.parse)
+        self.banner.content.addLayout(inputs)
+        self.strip = QFrame()
+        self.strip.setFixedHeight(58)
+        pick = row(self.strip, 12, (0, 12, 0, 0))
+        self.count = label("分集", 14, INK, True)
+        pick.addWidget(self.count)
+        self.parts = PartPicker()
+        self.parts.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.parts.setAccessibleName("选择分集")
+        self.parts.setItemDelegate(QStyledItemDelegate(self.parts))
+        self.parts.setFont(face(14))
+        self.parts.setFixedHeight(42)
+        self.parts.setMaxVisibleItems(10)
+        self.parts.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.parts.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        pick.addWidget(self.parts, 1)
+        self.summary = label("", 13, MUTED)
+        pick.addWidget(self.summary)
+        self.body.insertWidget(1, self.strip)
+        self.strip.hide()
         self.cover = Tile("封面", "image", ORANGE, [("JPG   ·   原始尺寸", "jpg")], True)
         self.sound = Tile("音频", "note", VIOLET,
                           [("M4A   ·   原生音轨", "m4a"), ("MP3   ·   192 kbps", "mp3")], True)
-        qualities = [("1080P", "1080"), ("1080P 60帧", "1080p60"), ("4K", "2160"),
-                     ("720P", "720"), ("480P", "480"), ("360P", "360")]
-        self.video = Tile("视频", "video", AZURE,
-                          [(f"MP4   ·   {name}", val) for name, val in qualities], True)
+        self.video = Tile("视频", "video", AZURE, [("解析后选择画质", "")], True)
         self.video.setChecked(True)
-        self.video.setToolTip("视频包含声音。选中音频还会额外保存一份音轨。清晰度取可用的最高档，受观看权限限制。")
+        self.video.setToolTip("视频包含声音。解析后点击下方选择当前分集的实际画质。")
         self.sound.setToolTip("单独导出音轨。点击下方格式可切换 M4A 或 MP3。")
         self.cover.setToolTip("仅勾选封面时不会下载音视频。")
         self.cards = [self.cover, self.sound, self.video]
         self.add_cards(self.cards)
         self.extra.clicked.connect(self.toggle_all)
-        self.link.edit.textChanged.connect(self.changed)
+        self.link.edit.textChanged.connect(self.clear_result)
+
+    def clear_result(self):
+        self.catalog = None
+        self.strip.hide()
+        self.parts.blockSignals(True)
+        self.parts.clear()
+        self.parts.blockSignals(False)
+        self.sub.setText("支持视频链接、分享短链、BV 号和 av 号")
+        self.sub.setToolTip("")
+        self.set_tiers()
+        self.changed.emit()
+
+    def set_catalog(self, catalog):
+        self.catalog = catalog
+        self.sub.setText(self.sub.fontMetrics().elidedText(
+            catalog.title, Qt.TextElideMode.ElideRight, max(320, self.sub.width()-8)))
+        self.sub.setToolTip(catalog.title)
+        count = len(catalog.parts)
+        self.count.setText(f"分集 · 共 {count} 集" if count > 1 else "当前视频")
+        self.parts.blockSignals(True)
+        self.parts.clear()
+        for i, part in enumerate(catalog.parts):
+            title = part.title
+            if count > 1 and not title.startswith("P"):
+                title = f"{i+1:02d}  {title}"
+            if part.duration:
+                title += "    ·    " + part.duration
+            self.parts.addItem(title)
+            self.parts.setItemData(i, title, Qt.ItemDataRole.ToolTipRole)
+        self.parts.setCurrentIndex(catalog.selected)
+        self.parts.blockSignals(False)
+        self.parts.setEnabled(count > 1)
+        self.strip.show()
+        self.set_tiers()
+        self.changed.emit()
+
+    @property
+    def current(self):
+        index = self.parts.currentIndex()
+        return self.catalog.parts[index] if self.catalog and index >= 0 else None
+
+    @property
+    def selected_quality(self):
+        return next((q for q in self.tiers if q.fmt == self.video.value), None)
+
+    def set_tiers(self, tiers=(), has_audio=False, unavailable=(), *, inspected=False, fetching=False):
+        self.tiers, self.has_audio, self.inspected = tiers, has_audio, inspected
+        empty = "正在读取画质…" if fetching else ("暂无可用画质" if inspected else "解析后选择画质")
+        self.video.items = [(f"MP4  ·  {q.label}", q.fmt) for q in tiers] or [(empty, "")]
+        self.video.unavailable = unavailable
+        self.video.value = self.video.items[0][1]
+        self.video.sync_name()
+        total = len(tiers) + len(unavailable)
+        desc = f"画质 {len(tiers)}/{total} 档可用" if unavailable else f"可用画质 {len(tiers)} 档"
+        self.summary.setText("读取画质中…" if fetching else (desc if inspected else ""))
+        self.summary.setToolTip("\n".join([f"{q.label}    {q.detail}" for q in tiers] + list(unavailable)))
+        self.parts.setToolTip(self.parts.currentText())
+
+    def needs_analysis(self):
+        return not self.catalog or (not self.inspected and (self.video.isChecked() or self.sound.isChecked()))
 
     def toggle_all(self):
         select = not all(c.isChecked() for c in self.cards)
@@ -127,10 +226,17 @@ class DownloadPage(Page):
         self.hint.setText(f"已选 {count} 项，可多选" if count else "请至少选择一项")
         self.changed.emit()
 
-    def options(self):
-        return DownloadOptions(parse_link(self.link.edit.text()), self.cover.isChecked(),
-                               self.sound.value if self.sound.isChecked() else "",
-                               self.video.isChecked(), self.video.value)
+    def options(self, account=Account()):
+        if self.needs_analysis():
+            raise ValueError("请先解析链接，确认分集与画质。")
+        video = self.video.isChecked()
+        if video and not self.selected_quality:
+            raise ValueError("本集没有可用的视频画质，请检查登录状态或切换分集。")
+        if self.sound.isChecked() and not video and not self.has_audio:
+            raise ValueError("本集没有可单独下载的音轨。")
+        return DownloadOptions(self.current.url, self.cover.isChecked(),
+                               self.sound.value if self.sound.isChecked() else "", video,
+                               self.selected_quality if video else None, account)
 
 
 class ConvertPage(Page):

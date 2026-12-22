@@ -17,11 +17,14 @@ from yt_dlp import YoutubeDL
 from yt_dlp.networking.common import Response
 
 from app import Window, make_app
+from bili_account import AccountStore
+from bili_video import Quality, catalog
 from engine import (AudioOptions, CODECS, Cancelled, DownloadOptions, Job, encode_args, ffmpeg_path,
                     parse_link, resolve_link, source_bitrate)
 
 BV = "BV1xx411c7mD"
 LINK = "https://www.bilibili.com/video/" + BV
+TEST_QUALITY = Quality("v", 96, 64, 12, 0, "SDR", True, "avc1")
 
 
 def make_job(folder):
@@ -148,7 +151,8 @@ class PipelineTests(unittest.TestCase):
                 "extractor_key": "BiliBili", "webpage_url": LINK,
                 "formats": [
                     {"format_id": "v", "ext": "mp4", "vcodec": "avc1", "acodec": "none",
-                     "height": 64, "url": "https://media.invalid/video.mp4"},
+                     "width": 96, "height": 64, "quality": 0, "fps": 12,
+                     "dynamic_range": "SDR", "url": "https://media.invalid/video.mp4"},
                     {"format_id": "a", "ext": "m4a", "acodec": "mp4a", "vcodec": "none",
                      "url": "https://media.invalid/audio.m4a"},
                 ],
@@ -162,15 +166,15 @@ class PipelineTests(unittest.TestCase):
             return Response(io.BytesIO(data), request.url, {"Content-Length":str(len(data))})
 
         data = {"title": "测试 / 媒体", "bvid": BV, "pic": "https://i0.hdslb.com/cover.png"}
-        view = Mock()
-        view.json.return_value = {"data": {} if broken_cover else data}
         picture = Mock(content=(self.base/"cover.png").read_bytes())
-        with patch("engine.requests.get", side_effect=[view, picture]) as get, \
+        with patch("engine.metadata", return_value={} if broken_cover else data) as meta, \
+                patch("engine.requests.get", return_value=picture) as get, \
                 patch.object(Path, "home", return_value=self.base), \
                 patch.object(YoutubeDL, "extract_info", extract), \
                 patch.object(YoutubeDL, "urlopen", read_stream):
             self.job.download(options)
-            self.assertEqual(get.call_count, (1 if broken_cover else 2) if options.cover else 0)
+            self.assertEqual(meta.call_count, int(options.cover))
+            self.assertEqual(get.call_count, int(options.cover and not broken_cover))
         return requests
 
     def test_seven_download_selections(self):
@@ -181,7 +185,8 @@ class PipelineTests(unittest.TestCase):
                 choices = (cover, audio, video)
                 sub = self.folder / "".join(str(int(x)) for x in choices)
                 self.job = make_job(sub)
-                requested = self.simulate(DownloadOptions(BV, cover, "m4a" if audio else "", video))
+                requested = self.simulate(DownloadOptions(BV, cover, "m4a" if audio else "", video,
+                                                           TEST_QUALITY if video else None))
                 self.assertEqual(self.job.errors, [])
                 want = {ext for ext, yes in zip((".jpg", ".m4a", ".mp4"), choices) if yes}
                 self.assertEqual({p.suffix for p in sub.iterdir()}, want)
@@ -206,10 +211,13 @@ class PipelineTests(unittest.TestCase):
 class WindowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = make_app()
+        from PyQt6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or make_app()
 
     def setUp(self):
-        self.window = Window()
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.window = Window(AccountStore(Path(self.tmp.name)))
         self.window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
         self.window.show()
         self.app.processEvents()
@@ -217,9 +225,15 @@ class WindowTests(unittest.TestCase):
 
     def test_interaction(self):
         win = self.window
+        self.assertFalse(win.windowIcon().isNull())
+        self.assertFalse(win.windowIcon().pixmap(32, 32).isNull())
         page = win.download
         page.link.edit.setText(BV)
-        self.assertEqual(page.options(), DownloadOptions(LINK))
+        with self.assertRaises(ValueError):
+            page.options()
+        page.set_catalog(catalog(LINK, {"title": "测试", "bvid": BV}))
+        page.set_tiers([TEST_QUALITY], True, inspected=True)
+        self.assertEqual(page.options(), DownloadOptions(LINK, quality=TEST_QUALITY))
         page.video.click()
         self.assertFalse(win.primary.isEnabled())
         page.cover.click()
